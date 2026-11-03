@@ -9,9 +9,13 @@ import SwiftUI
 
 @main
 struct Untitled20App: App {
+    @StateObject private var store = CeremonyStore()
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environmentObject(store)
+                .tint(Theme.gold)
         }
     }
 }

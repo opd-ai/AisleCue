@@ -9,20 +9,11 @@ import SwiftUI
 
 struct ContentView: View {
     var body: some View {
-        VStack {
-            Image(systemName: "checkmark.seal.fill")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-                .font(.title)
-                .padding()
-            Text("Untitled20 running.")
-                .font(.title)
-                .padding()
-        }
-        .padding()
+        CeremoniesHomeView()
     }
 }
 
 #Preview {
     ContentView()
+        .environmentObject(CeremonyStore())
 }
