@@ -20,6 +20,11 @@ enum Theme {
     static let night = Color(red: 0.110, green: 0.102, blue: 0.086)
     static let nightText = Color(red: 0.955, green: 0.938, blue: 0.902)
 
+    /// Run mode drift against the planned running order: warm coral when the
+    /// ceremony is running late, sage when it is ahead.
+    static let runningLate = Color(red: 0.957, green: 0.541, blue: 0.416)
+    static let runningAhead = Color(red: 0.604, green: 0.780, blue: 0.576)
+
     static func serif(_ style: Font.TextStyle, weight: Font.Weight = .semibold) -> Font {
         .system(style, design: .serif, weight: weight)
     }

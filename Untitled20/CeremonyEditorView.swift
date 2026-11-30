@@ -11,24 +11,101 @@ private struct SheetID: Identifiable {
     let id: UUID
 }
 
+private struct RunModeSheet: Identifiable {
+    let id = UUID()
+    let kind: RunModeKind
+}
+
 struct CeremonyEditorView: View {
     let ceremonyID: UUID
+    let initialCueID: UUID?
+    /// The stack's path, so a menu item can push the ceremony's other screens.
+    @Binding var path: NavigationPath
+
+    init(ceremonyID: UUID, path: Binding<NavigationPath>, initialCueID: UUID? = nil) {
+        self.ceremonyID = ceremonyID
+        self.initialCueID = initialCueID
+        self._path = path
+    }
 
     @EnvironmentObject private var store: CeremonyStore
+    @State private var initialCueHandled = false
     @State private var editingCueID: SheetID?
     @State private var splittingCueID: SheetID?
     @State private var showingPaste = false
     @State private var showingDetails = false
-    @State private var showingRun = false
+    @State private var runSheet: RunModeSheet?
+    @State private var exportedBook: ExportedCueBook?
+    @State private var dayPlanToShare: DayPlanShare?
+    @State private var exportFailed = false
+    @State private var showingTemplateSave = false
+    @State private var savedTemplatePending = false
+    @State private var templateSaved = false
+    @State private var showingDuplicate = false
+    /// The copy saved by the duplicate sheet, opened once the sheet has closed.
+    @State private var duplicatedID: UUID?
+    @State private var showingSearch = false
+    /// The cue picked in the search screen, opened once that screen has closed.
+    @State private var searchResultCueID: UUID?
+    /// The cue whose script is being kept in the readings library.
+    @State private var savingCueID: SheetID?
+    @State private var readingSavePending = false
+    @State private var readingSaved = false
 
     private var ceremony: Ceremony {
         store.ceremonies.first(where: { $0.id == ceremonyID }) ?? Ceremony()
+    }
+
+    private var paperworkMenuTitle: String {
+        let count = ceremony.paperworkPhotos.count
+        guard count > 0 else { return "Paperwork" }
+        return "Paperwork · \(count) photo\(count == 1 ? "" : "s")"
     }
 
     var body: some View {
         List {
             Section {
                 detailsHeader
+            }
+
+            if ceremony.showsDayLogistics {
+                Section {
+                    OnTheDayCard(ceremony: ceremony)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+                }
+            }
+
+            Section {
+                CeremonyNotesCard(notes: Binding(
+                    get: { ceremony.coupleNotes },
+                    set: { newValue in
+                        store.mutate(ceremonyID) { $0.coupleNotes = newValue }
+                    }
+                ))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+            }
+
+            Section {
+                RemindMeCard(ceremony: ceremony, onSettingsChange: { eveningHour, leadMinutes in
+                    store.mutate(ceremonyID) {
+                        $0.eveningReminderHour = eveningHour
+                        $0.startReminderLeadMinutes = leadMinutes
+                    }
+                    if let updated = store.ceremonies.first(where: { $0.id == ceremonyID }) {
+                        rescheduleReminders(for: updated)
+                    }
+                }, onChange: { enabled in
+                    store.mutate(ceremonyID) { $0.remindersEnabled = enabled }
+                }, onArrivalReminderChange: { enabled in
+                    store.mutate(ceremonyID) { $0.arrivalReminderEnabled = enabled }
+                })
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
             }
 
             Section {
@@ -65,6 +142,42 @@ struct CeremonyEditorView: View {
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             }
+
+            Section {
+                DayChecklistCard(
+                    items: ceremony.checklist,
+                    onToggle: toggleChecklistItem,
+                    onAdd: addChecklistItem,
+                    onRemove: removeChecklistItem
+                )
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
+            }
+
+            Section {
+                RehearsalTimingCard(
+                    cues: ceremony.cues,
+                    result: ceremony.rehearsal,
+                    onStart: { runSheet = RunModeSheet(kind: .rehearsal) },
+                    onClear: { clearTimings() }
+                )
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 10, trailing: 16))
+            }
+
+            Section {
+                PostCeremonyNotesCard(notes: Binding(
+                    get: { ceremony.postCeremonyNotes },
+                    set: { newValue in
+                        store.mutate(ceremonyID) { $0.postCeremonyNotes = newValue }
+                    }
+                ))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -76,7 +189,7 @@ struct CeremonyEditorView: View {
             ToolbarItem(placement: .topBarLeading) { EditButton() }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    showingRun = true
+                    runSheet = RunModeSheet(kind: .performance)
                 } label: {
                     Label("Run", systemImage: "play.circle.fill")
                         .foregroundStyle(Theme.gold)
@@ -91,6 +204,27 @@ struct CeremonyEditorView: View {
                         Label("Edit details", systemImage: "pencil")
                     }
                     Button {
+                        path.append(CeremonyPeopleRoute(ceremonyID: ceremonyID))
+                    } label: {
+                        Label("People involved", systemImage: "person.2")
+                    }
+                    Button {
+                        path.append(PaperworkRoute(ceremonyID: ceremonyID))
+                    } label: {
+                        Label(paperworkMenuTitle, systemImage: "camera.on.rectangle")
+                    }
+                    Button {
+                        path.append(ReadingsLibraryRoute(ceremonyID: ceremonyID))
+                    } label: {
+                        Label("Readings library", systemImage: "scroll")
+                    }
+                    Button {
+                        showingSearch = true
+                    } label: {
+                        Label("Find in cue book", systemImage: "magnifyingglass")
+                    }
+                    .disabled(ceremony.cues.isEmpty)
+                    Button {
                         showingPaste = true
                     } label: {
                         Label("Paste script", systemImage: "doc.on.clipboard")
@@ -100,19 +234,51 @@ struct CeremonyEditorView: View {
                     } label: {
                         Label("Add cue", systemImage: "plus")
                     }
+                    Divider()
+                    Button {
+                        runSheet = RunModeSheet(kind: .rehearsal)
+                    } label: {
+                        Label("Rehearse with timings", systemImage: "stopwatch")
+                    }
+                    .disabled(ceremony.cues.isEmpty)
+                    Divider()
+                    Button {
+                        shareDayPlan()
+                    } label: {
+                        Label("Share day plan", systemImage: "paperplane")
+                    }
+                    Button {
+                        exportPDF()
+                    } label: {
+                        Label("Share cue book as PDF", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(ceremony.cues.isEmpty)
+                    Button {
+                        showingTemplateSave = true
+                    } label: {
+                        Label("Save as template", systemImage: "bookmark")
+                    }
+                    .disabled(ceremony.cues.isEmpty)
+                    Button {
+                        showingDuplicate = true
+                    } label: {
+                        Label("Duplicate ceremony", systemImage: "doc.on.doc")
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
             }
         }
         .safeAreaInset(edge: .bottom) { bottomBar }
-        .fullScreenCover(isPresented: $showingRun) {
-            RunModeView(ceremonyID: ceremonyID)
+        .fullScreenCover(item: $runSheet) { sheet in
+            RunModeView(ceremonyID: ceremonyID, kind: sheet.kind)
                 .environmentObject(store)
         }
         .sheet(item: $editingCueID) { item in
             CueEditSheet(
                 cue: store.cueBinding(ceremonyID: ceremonyID, cueID: item.id),
+                plannedStart: plannedCue(for: item.id)?.start,
+                rehearsalDuration: ceremony.rehearsal?.duration(for: item.id),
                 onDelete: {
                     store.mutate(ceremonyID) { $0.cues.removeAll { $0.id == item.id } }
                 }
@@ -134,8 +300,107 @@ struct CeremonyEditorView: View {
         .sheet(isPresented: $showingDetails) {
             CeremonyDetailSheet(ceremony: ceremony) { updated in
                 store.upsert(updated)
+                rescheduleReminders(for: updated)
             }
             .tint(Theme.gold)
+        }
+        .sheet(isPresented: $showingTemplateSave, onDismiss: templateSheetDismissed) {
+            SaveTemplateSheet(ceremony: ceremony) { template in
+                store.addTemplate(template)
+                savedTemplatePending = true
+            }
+            .tint(Theme.gold)
+        }
+        .sheet(isPresented: $showingDuplicate, onDismiss: duplicateSheetDismissed) {
+            DuplicateCeremonySheet(ceremony: ceremony) { copy in
+                store.add(copy)
+                duplicatedID = copy.id
+            }
+            .tint(Theme.gold)
+        }
+        .sheet(isPresented: $showingSearch, onDismiss: openSearchedCue) {
+            CueSearchView(cues: ceremony.cues,
+                          ceremonyTitle: ceremony.displayTitle) { cueID in
+                searchResultCueID = cueID
+            }
+            .tint(Theme.gold)
+        }
+        .sheet(item: $savingCueID, onDismiss: readingSheetDismissed) { item in
+            saveReadingSheet(for: item.id)
+        }
+        .sheet(item: $exportedBook) { book in
+            ShareSheet(items: [book.url])
+        }
+        .sheet(item: $dayPlanToShare) { plan in
+            ShareSheet(items: [plan.text])
+        }
+        .alert("Couldn't create the PDF", isPresented: $exportFailed) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("Something went wrong while building the cue book file. Please try again.")
+        }
+        .alert("Template saved", isPresented: $templateSaved) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("It's now offered as a starting point when you create a new ceremony.")
+        }
+        .alert("Saved to the readings library", isPresented: $readingSaved) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("Open the Readings library from the ceremony's menu to copy it into any cue.")
+        }
+        .onAppear(perform: openInitialCueIfNeeded)
+    }
+
+    private func openInitialCueIfNeeded() {
+        guard !initialCueHandled, let cueID = initialCueID,
+              ceremony.cues.contains(where: { $0.id == cueID }) else { return }
+        initialCueHandled = true
+        DispatchQueue.main.async {
+            editingCueID = SheetID(id: cueID)
+        }
+    }
+
+    private func templateSheetDismissed() {
+        guard savedTemplatePending else { return }
+        savedTemplatePending = false
+        templateSaved = true
+    }
+
+    /// Keeps a cue's script in the readings library once the sheet closes.
+    private func saveReadingSheet(for cueID: UUID) -> some View {
+        let card = cue(by: cueID)
+
+        return SaveReadingSheet(cueTitle: card.title, script: card.script) { title, source in
+            store.addReading(SavedReading(title: title, source: source, script: card.script))
+            readingSavePending = true
+        }
+        .tint(Theme.gold)
+    }
+
+    private func readingSheetDismissed() {
+        guard readingSavePending else { return }
+        readingSavePending = false
+        readingSaved = true
+    }
+
+    /// Swaps the stack over to the new copy once the duplicate sheet has closed,
+    /// so the cue book doesn't pop out from under it.
+    private func duplicateSheetDismissed() {
+        guard let id = duplicatedID else { return }
+        duplicatedID = nil
+        path = NavigationPath([id])
+    }
+
+    /// Opens the cue picked in the search screen once that screen has closed, so
+    /// the editor never has to come up over the search.
+    private func openSearchedCue() {
+        guard let id = searchResultCueID else { return }
+        searchResultCueID = nil
+        // A beat after the search has finished dismissing, so the editor's own
+        // sheet isn't asked for while the first one is still on its way out.
+        DispatchQueue.main.async {
+            editingCueID = SheetID(id: id)
         }
     }
 
@@ -160,7 +425,7 @@ struct CeremonyEditorView: View {
     }
 
     private func cueRow(index: Int, cue: CueCard) -> some View {
-        CueRowView(number: index + 1, card: cue)
+        CueRowView(number: index + 1, card: cue, plannedStart: plannedStart(at: index))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -189,6 +454,12 @@ struct CeremonyEditorView: View {
             }
         }
         Divider()
+        Button {
+            savingCueID = SheetID(id: cue.id)
+        } label: {
+            Label("Save to readings library", systemImage: "scroll")
+        }
+        .disabled(cue.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         Button(role: .destructive) {
             store.mutate(ceremonyID) { $0.cues.removeAll { $0.id == cue.id } }
         } label: {
@@ -229,8 +500,63 @@ struct CeremonyEditorView: View {
 
     // MARK: - Actions
 
+    private func shareDayPlan() {
+        dayPlanToShare = DayPlanShare(text: DayPlanTextBuilder.makePlan(for: ceremony))
+    }
+
+    private func exportPDF() {
+        guard let url = CueBookPDFBuilder().makePDF(for: ceremony) else {
+            exportFailed = true
+            return
+        }
+        exportedBook = ExportedCueBook(url: url)
+    }
+
+    private func clearTimings() {
+        store.mutate(ceremonyID) { $0.rehearsal = nil }
+    }
+
+    /// Ceremony details or reminder settings may have changed. Reconcile all
+    /// three notification requests, preserving whichever reminders are enabled.
+    private func rescheduleReminders(for ceremony: Ceremony) {
+        Task { await CeremonyReminders.schedule(for: ceremony) }
+    }
+
+    private func toggleChecklistItem(_ id: UUID) {
+        store.mutate(ceremonyID) { ceremony in
+            guard let index = ceremony.checklist.firstIndex(where: { $0.id == id }) else { return }
+            ceremony.checklist[index].isReady.toggle()
+        }
+    }
+
+    private func addChecklistItem(_ title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.mutate(ceremonyID) { $0.checklist.append(ChecklistItem(title: trimmed)) }
+    }
+
+    private func removeChecklistItem(_ id: UUID) {
+        store.mutate(ceremonyID) { $0.checklist.removeAll { $0.id == id } }
+    }
+
     private func cue(by id: UUID) -> CueCard {
         ceremony.cues.first(where: { $0.id == id }) ?? CueCard(title: "", script: "")
+    }
+
+    /// The running order: when each cue should start, from the ceremony's start
+    /// time plus the rehearsal timings or the per-cue estimates.
+    private var plan: [PlannedCue] {
+        CueSchedule.plan(for: ceremony)
+    }
+
+    private func plannedStart(at index: Int) -> Date? {
+        let plan = self.plan
+        guard plan.indices.contains(index) else { return nil }
+        return plan[index].start
+    }
+
+    private func plannedCue(for cueID: UUID) -> PlannedCue? {
+        plan.first { $0.cueID == cueID }
     }
 
     private func addCue() {
@@ -291,6 +617,8 @@ struct CeremonyEditorView: View {
 struct CueRowView: View {
     let number: Int
     let card: CueCard
+    /// When the ceremony's running order says this cue should start.
+    var plannedStart: Date? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -302,9 +630,17 @@ struct CueRowView: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(card.title.isEmpty ? "Untitled cue" : card.title)
-                    .font(Theme.serif(.headline, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(card.title.isEmpty ? "Untitled cue" : card.title)
+                        .font(Theme.serif(.headline, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+
+                    Spacer(minLength: 8)
+
+                    if let plannedStart {
+                        plannedTime(plannedStart)
+                    }
+                }
 
                 if !card.script.isEmpty {
                     Text(card.script)
@@ -334,6 +670,24 @@ struct CueRowView: View {
         .shadow(color: .black.opacity(0.05), radius: 5, y: 2)
     }
 
+    /// The clock time this cue is planned to start, as a glance down the book.
+    private func plannedTime(_ start: Date) -> some View {
+        let label = CueSchedule.clockLabel(for: start)
+
+        return HStack(spacing: 4) {
+            Image(systemName: "clock")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Theme.gold.opacity(0.85))
+            Text(label)
+                .font(.system(.caption, design: .rounded, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(Theme.inkSoft)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Planned for \(label)")
+    }
+
     private func annotation(icon: String, text: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: icon)
@@ -351,9 +705,21 @@ struct CueRowView: View {
 
 struct CueEditSheet: View {
     @Binding var cue: CueCard
+    /// When the running order has this cue starting.
+    var plannedStart: Date? = nil
+    /// What the last rehearsal measured for this cue, if anything.
+    var rehearsalDuration: TimeInterval? = nil
     var onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+
+    @EnvironmentObject private var store: CeremonyStore
+
+    @State private var showingSaveToLibrary = false
+
+    private var hasScript: Bool {
+        !cue.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -367,6 +733,7 @@ struct CueEditSheet: View {
                     TextField("Phonetic name note (e.g. Saoirse = SUR-sha)", text: $cue.nameNote)
                     TextField("Reminder (e.g. Hand mic to reader)", text: $cue.reminder)
                 }
+                plannedTimeSection
                 Section {
                     Button(role: .destructive) {
                         onDelete()
@@ -381,12 +748,86 @@ struct CueEditSheet: View {
             .navigationTitle("Edit cue")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button {
+                            showingSaveToLibrary = true
+                        } label: {
+                            Label("Save to readings library", systemImage: "scroll")
+                        }
+                        .disabled(!hasScript)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Cue actions")
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
                 }
             }
+            .sheet(isPresented: $showingSaveToLibrary) {
+                SaveReadingSheet(cueTitle: cue.title, script: cue.script) { title, source in
+                    store.addReading(SavedReading(title: title,
+                                                  source: source,
+                                                  script: cue.script))
+                }
+                .tint(Theme.gold)
+            }
         }
+    }
+
+    // MARK: - Planned time
+
+    /// The cue's place in the running order, and the length it is planned to run
+    /// for: measured in rehearsal, set by hand, or guessed from the script.
+    private var plannedTimeSection: some View {
+        Section("Planned time") {
+            if let plannedStart {
+                LabeledContent("Starts", value: CueSchedule.clockLabel(for: plannedStart))
+            }
+
+            if let rehearsalDuration {
+                LabeledContent("From rehearsal", value: DurationFormat.clock(rehearsalDuration))
+                Text("Rehearsal timings set the running order. Clear them on the ceremony screen to plan from your own estimates.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Stepper(value: estimateMinutes, in: 0...90) {
+                    HStack {
+                        Text("Length")
+                        Spacer()
+                        Text(DurationFormat.clock(effectiveEstimate))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if cue.estimatedDuration == nil {
+                    Text("Suggested from the length of the script. Adjust it to plan when this cue should start.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button("Use the suggested length") {
+                        cue.estimatedDuration = nil
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
+            }
+        }
+    }
+
+    /// The length the running order will use for this cue.
+    private var effectiveEstimate: TimeInterval {
+        cue.estimatedDuration ?? CueSchedule.suggestedLength(for: cue)
+    }
+
+    /// Whole minutes for the stepper, saved back on the cue as seconds.
+    private var estimateMinutes: Binding<Int> {
+        Binding(
+            get: { Int((effectiveEstimate / 60).rounded()) },
+            set: { cue.estimatedDuration = TimeInterval(max(0, $0) * 60) }
+        )
     }
 
     private var scriptEditor: some View {
